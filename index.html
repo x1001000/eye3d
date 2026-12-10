@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>裸眼 3D · 眼动追踪 Demo</title>
+<meta name="claude:search" content="A head-tracked glasses-free 3D demo: the screen acts as a window into a blue wireframe tunnel with floating colored spheres and a spinning cube. Moving the mouse, or your head via webcam face tracking, shifts the off-axis perspective so the scene shows real parallax. Similar to the classic Wii-remote head-tracking VR demo."><style>
+  html,body{margin:0;height:100%;background:#05070d;overflow:hidden;font:14px/1.5 system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:#e8ecf5}
+  canvas#c{position:fixed;inset:0;width:100vw;height:100vh;display:block}
+  #hud{position:fixed;left:12px;top:12px;background:rgba(10,14,24,.78);border:1px solid #243049;border-radius:10px;padding:12px 14px;width:270px;backdrop-filter:blur(6px)}
+  #hud h1{font-size:15px;margin:0 0 6px}
+  #hud label{display:flex;justify-content:space-between;gap:8px;margin:6px 0 0;font-size:13px}
+  #hud input[type=range]{width:100%}
+  #hud button{margin-top:8px;padding:6px 10px;border-radius:6px;border:1px solid #3b4d75;background:#172036;color:#e8ecf5;cursor:pointer;font:inherit}
+  #status{font-size:12px;color:#9fb0d0;margin-top:6px;white-space:pre-line}
+  #hud.min > :not(h1){display:none}
+  video#v{position:fixed;right:12px;bottom:12px;width:200px;transform:scaleX(-1);border-radius:8px;border:1px solid #243049;opacity:.85}
+  video#v.hide{display:none}
+  #dot{position:fixed;right:12px;bottom:12px;width:200px;height:150px;pointer-events:none;transform:scaleX(-1)}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud">
+  <h1>裸眼 3D · 眼动追踪</h1>
+  <div style="font-size:12px;color:#9fb0d0">单眼观看效果最佳（闭一只眼），坐在屏幕正前方约 50–70 cm，左右上下移动头部。</div>
+  <label>屏幕物理宽度 <span id="swv"></span></label>
+  <input id="sw" type="range" min="20" max="80" step="0.5" value="34">
+  <label>纵深 <span id="dpv"></span></label>
+  <input id="dp" type="range" min="10" max="120" step="1" value="45">
+  <label>摄像头水平视角 <span id="fovv"></span></label>
+  <input id="fov" type="range" min="40" max="90" step="1" value="60">
+  <button id="cam">开启摄像头</button>
+  <button id="prev">隐藏预览</button>
+  <button id="min">收起</button>
+  <div id="status">未开启摄像头：用鼠标模拟头部位置。</div>
+</div>
+<video id="v" playsinline muted class="hide"></video>
+<canvas id="dot" width="200" height="150"></canvas>
+
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+
+const $ = id => document.getElementById(id);
+const S = { W: 34, depth: 45, fovDeg: 60, ipd: 6.3 };  // 单位：cm
+const bind = (id, key, fmt) => {
+  const el = $(id), out = $(id + 'v');
+  const upd = () => { S[key] = +el.value; out.textContent = fmt(S[key]); if (key !== 'fovDeg') buildScene(); };
+  el.addEventListener('input', upd);
+  try { const v = localStorage.getItem('eye3d_' + id); if (v) el.value = v; } catch {}
+  el.addEventListener('change', () => { try { localStorage.setItem('eye3d_' + id, el.value); } catch {} });
+  S[key] = +el.value; out.textContent = fmt(S[key]);
+};
+
+/* ---------- Three.js ---------- */
+const renderer = new THREE.WebGLRenderer({ canvas: $('c'), antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x05070d);
+scene.fog = new THREE.Fog(0x05070d, 60, 220);
+const camera = new THREE.PerspectiveCamera();
+scene.add(new THREE.AmbientLight(0xffffff, 0.35));
+const sun = new THREE.DirectionalLight(0xffffff, 1.6); sun.position.set(20, 30, 40); scene.add(sun);
+let world = new THREE.Group(); scene.add(world);
+
+const screenH = () => S.W * innerHeight / innerWidth;
+
+function buildScene() {
+  scene.remove(world); world = new THREE.Group(); scene.add(world);
+  const W = S.W, H = screenH(), D = S.depth, w = W / 2, h = H / 2;
+
+  // 屏幕后方的“隧道盒子”网格：让屏幕像一扇窗
+  const pts = [], n = 10;
+  for (let i = 0; i <= n; i++) {           // 纵深方向的矩形框
+    const z = -D * i / n;
+    pts.push(-w,-h,z, w,-h,z,  w,-h,z, w,h,z,  w,h,z, -w,h,z,  -w,h,z, -w,-h,z);
+  }
+  for (let i = 0; i <= n; i++) {           // 沿深度的纵线
+    const x = -w + W * i / n, y = -h + H * i / n;
+    pts.push(x,-h,0, x,-h,-D,  x,h,0, x,h,-D,  -w,y,0, -w,y,-D,  w,y,0, w,y,-D);
+  }
+  for (let i = 0; i <= n; i++) {           // 后墙网格
+    const x = -w + W * i / n, y = -h + H * i / n;
+    pts.push(x,-h,-D, x,h,-D,  -w,y,-D, w,y,-D);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+  world.add(new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: 0x2f6bff, transparent: true, opacity: 0.55 })));
+
+  // 悬浮目标：有的在屏幕后，有的“跳出”屏幕
+  const targets = [
+    [-0.25, 0.15, -0.85, 0xff4d6d], [0.28, -0.2, -0.6, 0xffc93c], [0.05, 0.25, -0.35, 0x3ce7a1],
+    [-0.3, -0.25, -0.15, 0x7a8cff], [0.18, 0.05, 0.12, 0xff8a3c], [-0.08, -0.08, 0.25, 0xf2f5ff],
+  ];
+  const r = W * 0.035;
+  for (const [fx, fy, fz, col] of targets) {
+    const x = fx * W, y = fy * H * 1.6, z = fz * D;
+    const m = new THREE.Mesh(new THREE.SphereGeometry(r, 32, 16),
+      new THREE.MeshStandardMaterial({ color: col, roughness: 0.35, metalness: 0.1 }));
+    m.position.set(x, y, z); world.add(m);
+    // 从后墙拉一根线到目标，增强深度感
+    const lg = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(x, y, -D), new THREE.Vector3(x, y, z - r)]);
+    world.add(new THREE.Line(lg, new THREE.LineBasicMaterial({ color: col, transparent: true, opacity: 0.6 })));
+    // 后墙上的“影子”圆圈
+    const ring = new THREE.Mesh(new THREE.RingGeometry(r * 0.9, r * 1.1, 32),
+      new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.5 }));
+    ring.position.set(x, y, -D + 0.01); world.add(ring);
+  }
+  // 中间一个旋转的立方体
+  const cube = new THREE.Mesh(new THREE.BoxGeometry(W * 0.12, W * 0.12, W * 0.12),
+    new THREE.MeshStandardMaterial({ color: 0x22d3ee, roughness: 0.25, metalness: 0.3 }));
+  cube.position.set(0, 0, -D * 0.5); cube.name = 'cube'; world.add(cube);
+}
+
+/* ---------- 离轴投影（屏幕 = 窗户）---------- */
+const eye = new THREE.Vector3(0, 0, 60), target = eye.clone();
+function updateCamera() {
+  const W = S.W, H = screenH(), near = 0.5, far = 1000;
+  const ez = Math.max(eye.z, 5);
+  camera.position.set(eye.x, eye.y, ez);
+  camera.quaternion.identity();           // 始终正对屏幕平面，靠非对称视锥实现视差
+  camera.updateMatrixWorld();
+  const k = near / ez;
+  camera.projectionMatrix.makePerspective(
+    (-W / 2 - eye.x) * k, (W / 2 - eye.x) * k,
+    (H / 2 - eye.y) * k, (-H / 2 - eye.y) * k, near, far);
+  camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+}
+
+/* ---------- 鼠标回退 ---------- */
+let tracking = false;
+addEventListener('pointermove', e => {
+  if (tracking) return;
+  target.set((e.clientX / innerWidth - 0.5) * S.W * 1.2, -(e.clientY / innerHeight - 0.5) * screenH() * 1.2, 60);
+});
+
+/* ---------- 眼动追踪（MediaPipe Face Landmarker）---------- */
+const video = $('v'), dot = $('dot'), dctx = dot.getContext('2d');
+let landmarker = null, lastT = -1;
+async function startCamera() {
+  const st = $('status');
+  try {
+    st.textContent = '加载人脸模型中…';
+    const { FaceLandmarker, FilesetResolver } =
+      await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs');
+    const fs = await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+    landmarker = await FaceLandmarker.createFromOptions(fs, {
+      baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task', delegate: 'GPU' },
+      runningMode: 'VIDEO', numFaces: 1,
+    });
+    st.textContent = '请求摄像头权限…';
+    video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480, facingMode: 'user' } });
+    await video.play();
+    video.classList.remove('hide');
+    tracking = true;
+    st.textContent = '追踪中…';
+  } catch (err) {
+    st.textContent = '启动失败：' + (err && err.message || err) + '\n（需通过 http://localhost 或 https 打开）';
+  }
+}
+
+function track() {
+  if (!landmarker || video.readyState < 2 || video.currentTime === lastT) return;
+  lastT = video.currentTime;
+  const res = landmarker.detectForVideo(video, performance.now());
+  const vw = video.videoWidth, vh = video.videoHeight;
+  dctx.clearRect(0, 0, dot.width, dot.height);
+  const lm = res.faceLandmarks && res.faceLandmarks[0];
+  if (!lm) { $('status').textContent = '未检测到人脸'; return; }
+  const a = lm[468], b = lm[473];                 // 左右虹膜中心
+  const dx = (a.x - b.x) * vw, dy = (a.y - b.y) * vh;
+  const dPx = Math.hypot(dx, dy);
+  const f = (vw / 2) / Math.tan(S.fovDeg * Math.PI / 360);   // 焦距（像素）
+  const Z = f * S.ipd / dPx;                      // 针孔模型：距离 = f · 瞳距 / 像素瞳距
+  const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+  const X = (0.5 - mx) * vw * Z / f;              // 原始画面是镜像关系，取反
+  const Y = (0.5 - my) * vh * Z / f + screenH() / 2;  // 摄像头在屏幕上边缘
+  target.set(X, Y, Z);
+  $('status').textContent = `眼睛位置 (cm)\nx ${X.toFixed(1)}  y ${Y.toFixed(1)}  z ${Z.toFixed(1)}`;
+  dctx.fillStyle = '#3ce7a1';
+  for (const p of [a, b]) { dctx.beginPath(); dctx.arc(p.x * dot.width, p.y * dot.height, 3, 0, 7); dctx.fill(); }
+}
+
+/* ---------- UI ---------- */
+bind('sw', 'W', v => v + ' cm');
+bind('dp', 'depth', v => v + ' cm');
+bind('fov', 'fovDeg', v => v + '°');
+$('cam').onclick = () => { if (!tracking) startCamera(); };
+$('prev').onclick = () => { const h = video.classList.toggle('hide'); dot.style.display = h ? 'none' : ''; $('prev').textContent = h ? '显示预览' : '隐藏预览'; };
+$('min').onclick = () => { const m = $('hud').classList.toggle('min'); $('min').textContent = m ? '展开' : '收起'; };
+function resize() { renderer.setSize(innerWidth, innerHeight, false); buildScene(); }
+addEventListener('resize', resize); resize();
+
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  track();
+  eye.lerp(target, tracking ? 0.4 : 0.15);
+  const cube = world.getObjectByName('cube');
+  if (cube) { const t = clock.getElapsedTime(); cube.rotation.set(t * 0.5, t * 0.7, 0); }
+  updateCamera();
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>
